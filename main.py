@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 
 import argparse
+import fcntl
+import shutil
+import unicodedata
 import ipaddress
 import json
 import os
@@ -31,7 +34,10 @@ class DNSResponseError(DNSError):
 
 
 def normalize_domain(domain):
-    domain = domain.strip().rstrip(".")
+    domain = domain.strip()
+    if domain == ".":
+        return "."
+    domain = domain.removesuffix(".")
     if not domain:
         raise ValueError("Empty DNS name")
     try:
@@ -76,14 +82,14 @@ def decode_name(packet, offset):
             raise DNSError("Invalid DNS label encoding")
         offset += 1
         if length == 0:
-            return ".".join(labels), next_offset if next_offset is not None else offset
+            return ".".join(labels) or ".", next_offset if next_offset is not None else offset
         if length > 63 or offset + length > len(packet):
             raise DNSError("Invalid DNS label length")
         try:
             labels.append(packet[offset:offset + length].decode("ascii"))
         except UnicodeDecodeError as exc:
             raise DNSError("Non-ASCII DNS label") from exc
-        if sum(len(label) + 1 for label in labels) > 255:
+        if sum(len(label) + 1 for label in labels) > 254:
             raise DNSError("DNS name too long")
         offset += length
     raise DNSError("Excessive DNS name compression")
@@ -92,6 +98,8 @@ def decode_name(packet, offset):
 def parse_rdata(packet, start, length, rtype):
     end = start + length
     raw = packet[start:end]
+    if rtype == 1 and length != 4 or rtype == 28 and length != 16:
+        raise DNSError("Invalid address RDATA length")
     if rtype == 1 and length == 4:
         return str(ipaddress.IPv4Address(raw))
     if rtype == 28 and length == 16:
@@ -133,6 +141,19 @@ def parse_rdata(packet, start, length, rtype):
             strings.append(raw[pos:pos + size].decode("utf-8", "replace"))
             pos += size
         return strings
+    if rtype == 257:
+        if length < 2 or raw[1] == 0 or raw[1] + 2 > length:
+            raise DNSError("Malformed CAA RDATA")
+        return {"flags": raw[0], "tag": raw[2:2+raw[1]].decode("ascii", "replace"), "value": raw[2+raw[1]:].decode("utf-8", "replace")}
+    if rtype in (43, 48, 52):
+        minimum = 3 if rtype == 52 else 4
+        if length < minimum:
+            raise DNSError("Truncated security RDATA")
+        if rtype == 43:
+            return {"key_tag": int.from_bytes(raw[:2], "big"), "algorithm": raw[2], "digest_type": raw[3], "digest": raw[4:].hex()}
+        if rtype == 48:
+            return {"flags": int.from_bytes(raw[:2], "big"), "protocol": raw[2], "algorithm": raw[3], "public_key": base64.b64encode(raw[4:]).decode("ascii")}
+        return {"usage": raw[0], "selector": raw[1], "matching_type": raw[2], "association": raw[3:].hex()}
     return raw.hex()
 
 
@@ -176,9 +197,11 @@ def parse_response(packet, transaction, domain, qtype):
         raise DNSError("Truncated DNS question")
     question_type, question_class = struct.unpack_from("!HH", packet, offset)
     offset += 4
-    if name.lower().rstrip(".") != domain or question_type != qtype or question_class != 1:
+    if normalize_domain(name) != domain or question_type != qtype or question_class != 1:
         raise DNSError("DNS response question mismatch")
     records = []
+    extended_code = 0
+    opt_seen = False
     for count, section in ((answers, "answer"), (authority, "authority"), (additional, "additional")):
         for _ in range(count):
             name, offset = decode_name(packet, offset)
@@ -188,10 +211,17 @@ def parse_response(packet, transaction, domain, qtype):
             offset += 10
             if offset + length > len(packet):
                 raise DNSError("Truncated resource record data")
-            if rclass == 1:
+            if rtype == 41:
+                if opt_seen or section != "additional" or name != ".":
+                    raise DNSError("Invalid OPT record")
+                opt_seen = True
+                extended_code = ttl >> 24
+            elif rclass == 1:
                 records.append(Record(name, rtype, ttl, parse_rdata(packet, offset, length, rtype), section))
             offset += length
-    code = flags & 15
+    if offset != len(packet):
+        raise DNSError("Trailing DNS packet bytes")
+    code = (extended_code << 4) | (flags & 15)
     if code not in (0, 3):
         raise DNSResponseError(code)
     soa = [r for r in records if r.section == "authority" and r.type == 6 and isinstance(r.data, dict)]
@@ -408,10 +438,10 @@ class Resolver:
             if response.status == "NXDOMAIN":
                 return response
             answers = [r for r in response.records if r.section == "answer"]
-            target = [r for r in answers if r.type == qtype and r.name.lower().rstrip(".") == current]
+            target = [r for r in answers if r.type == qtype and normalize_domain(r.name) == current]
             if target or qtype == 255 or not follow:
                 return Response(response.status, target if target else answers, response.negative_ttl)
-            cnames = [r for r in answers if r.type == 5 and r.name.lower().rstrip(".") == current]
+            cnames = [r for r in answers if r.type == 5 and normalize_domain(r.name) == current]
             if not cnames:
                 return Response(response.status, [], response.negative_ttl)
             current = normalize_domain(str(cnames[0].data))
@@ -423,16 +453,33 @@ def reverse_domain(value):
     return address.reverse_pointer
 
 
+def terminal_safe(value):
+    return "".join(c if not unicodedata.category(c).startswith("C") else f"\\u{ord(c):04x}" for c in str(value))
+
+
+def lunar(value, rgb):
+    value = terminal_safe(value)
+    if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb":
+        return value
+    return f"\x1b[38;2;{rgb}m{value}\x1b[0m"
+
+
 def display(response, json_output, query, qtype):
     if json_output:
         print(json.dumps({"query": query, "type": NAMES.get(qtype, f"TYPE{qtype}"), "status": response.status, "records": [r.to_dict() for r in response.records]}, indent=2))
         return
-    print(f"DNS {NAMES.get(qtype, f'TYPE{qtype}')} for {query}: {response.status}")
-    if not response.records:
-        print("No records")
+    width = min(110, shutil.get_terminal_size((90, 24)).columns)
+    print(lunar("D N S   A T L A S  /  LUNAR EDITION", "183;167;231"))
+    print(lunar("─" * width, "83;105;145"))
+    print(lunar(f"{query}  /  {NAMES.get(qtype, qtype)}", "174;215;235"))
+    print(lunar(f"{response.status}  |  {len(response.records)} records", "155;210;193" if response.status == "NOERROR" else "235;199;142"))
     for record in response.records:
         data = json.dumps(record.data, ensure_ascii=False) if isinstance(record.data, (dict, list)) else str(record.data)
-        print(f"{record.name:<38} {record.ttl:>6} IN {NAMES.get(record.type, f'TYPE{record.type}'):<8} {data}")
+        print(lunar(f"  {record.name}  ·  {NAMES.get(record.type, record.type)}  ·  TTL {record.ttl}s  ·  {record.section}", "122;155;211"))
+        print("    " + terminal_safe(data))
+    if not response.records:
+        print("  No records")
+    print(lunar("─" * width, "83;105;145"))
 
 
 import base64
@@ -454,7 +501,7 @@ from contextlib import contextmanager
 from dataclasses import field
 
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 
 
 class ValidationError(DNSError):
@@ -1010,7 +1057,7 @@ class CachePolicy:
         if ttl <= 0:
             return 0
         limit = self.negative_max_ttl if negative else self.max_ttl
-        return min(max(int(ttl), self.min_ttl), limit)
+        return min(int(ttl), limit)
 
 
 class CacheAuditor:
@@ -1153,20 +1200,21 @@ class AdvancedResolver:
         self.history = history or EventHistory()
         self.metrics = metrics or CounterRegistry()
         self.client = TransportClient(self.options, self.history, self.metrics)
+        self.cache_policy = CachePolicy()
 
     def cache_key(self, query, server=None):
         servers = [server] if server else self.servers
         identity = ",".join(endpoint.label for endpoint in servers)
         return f"v3|{query.key}|{identity}|{int(self.options.tcp_only)}|{int(self.options.dnssec_ok)}"
 
-    def lookup(self, name, rtype, server=None):
+    def lookup(self, name, rtype, server=None, fresh=False):
         normalized = self.policy.validate_name(name)
         query = QuerySpec(normalized, rtype)
         endpoint = server
         if endpoint is not None and not isinstance(endpoint, ServerEndpoint):
             endpoint = ServerEndpoint(*endpoint)
         key = self.cache_key(query, endpoint)
-        if self.cache:
+        if self.cache and not fresh:
             cached = self.cache.get(key)
             if cached is not None:
                 self.metrics.increment("cache_hits")
@@ -1177,8 +1225,10 @@ class AdvancedResolver:
             try:
                 result = self.client.exchange(query, target)
                 result = self.policy.validate_answer(result)
-                if self.cache:
+                if self.cache and not fresh:
                     ttl = self._cache_ttl(query, result)
+                    ttl = self.cache_policy.clamp(ttl, result.status == "NXDOMAIN" or not any(r.section == "answer" for r in result.records))
+                    ttl = min([ttl] + [r.ttl for r in result.records])
                     if ttl > 0:
                         self.cache.put(key, result, ttl)
                 return result
@@ -1196,7 +1246,7 @@ class AdvancedResolver:
         for _ in range(11):
             changed = False
             for record in answers:
-                owner = record.name.lower().rstrip(".")
+                owner = normalize_domain(record.name)
                 if owner not in chain:
                     continue
                 if record.type == query.type or record.type == 5:
@@ -1213,7 +1263,7 @@ class AdvancedResolver:
             return min(record.ttl for record in selected)
         return max(0, response.negative_ttl)
 
-    def resolve(self, name, rtype, server=None, follow=True, max_depth=10):
+    def resolve(self, name, rtype, server=None, follow=True, max_depth=10, fresh=False):
         current = self.policy.validate_name(name)
         visited = set()
         chain_records = []
@@ -1221,20 +1271,20 @@ class AdvancedResolver:
             if current in visited:
                 raise DNSError("CNAME loop detected")
             visited.add(current)
-            response = self.lookup(current, rtype, server)
+            response = self.lookup(current, rtype, server, fresh=fresh)
             if response.status == "NXDOMAIN":
                 return Response(response.status, chain_records, response.negative_ttl)
             answers = [record for record in response.records if record.section == "answer"]
             for record in answers:
-                if record.type == 5 and record.name.lower().rstrip(".") in visited:
+                if record.type == 5 and normalize_domain(record.name) in visited:
                     if record not in chain_records:
                         chain_records.append(record)
-            matching = [record for record in answers if record.type == rtype and record.name.lower().rstrip(".") == current]
+            matching = [record for record in answers if record.type == rtype and normalize_domain(record.name) == current]
             if matching:
-                return Response(response.status, chain_records + matching, response.negative_ttl)
+                return Response(response.status, chain_records + [r for r in matching if r not in chain_records], response.negative_ttl)
             if rtype == 255 or not follow:
-                return Response(response.status, chain_records + answers, response.negative_ttl)
-            cname = next((record for record in answers if record.type == 5 and record.name.lower().rstrip(".") == current), None)
+                return Response(response.status, chain_records + [r for r in answers if r not in chain_records], response.negative_ttl)
+            cname = next((record for record in answers if record.type == 5 and normalize_domain(record.name) == current), None)
             if cname is None:
                 return Response(response.status, chain_records, response.negative_ttl)
             current = self.policy.validate_name(str(cname.data))
@@ -1322,7 +1372,7 @@ class ServerComparator:
         return {
             "query": name,
             "type": NAMES.get(rtype, f"TYPE{rtype}"),
-            "agreement": len(set(signatures)) <= 1,
+            "agreement": bool(results) and all(r["status"] != "ERROR" for r in results) and len(set(signatures)) == 1,
             "servers": [
                 {"server": endpoint.label, **result}
                 for endpoint, result in zip(endpoints, results)
@@ -1565,7 +1615,7 @@ class HealthChecker:
         for endpoint in endpoints:
             started = time.monotonic()
             try:
-                response = self.resolver.lookup(domain, rtype, endpoint)
+                response = self.resolver.lookup(domain, rtype, endpoint, fresh=True)
                 results.append({
                     "server": endpoint.label,
                     "healthy": True,
@@ -1604,7 +1654,7 @@ class DNSWatcher:
         while not self.iterations or count < self.iterations:
             started = time.monotonic()
             try:
-                response = self.resolver.resolve(domain, rtype)
+                response = self.resolver.resolve(domain, rtype, fresh=True)
                 current = canonical_response({
                     "status": response.status,
                     "records": [record.to_dict() for record in response.records],
@@ -1819,11 +1869,11 @@ class QuerySession:
         self.resolver = resolver
         self.journal = journal
 
-    def execute(self, domain, rtype, server=None):
+    def execute(self, domain, rtype, server=None, follow=True):
         query = QuerySpec(domain, rtype)
         started = time.monotonic()
         try:
-            response = self.resolver.resolve(query.name, query.type, server)
+            response = self.resolver.resolve(query.name, query.type, server, follow=follow)
         except Exception as exc:
             if self.journal:
                 self.journal.record(query, error=exc, duration=(time.monotonic() - started) * 1000)
@@ -1873,7 +1923,7 @@ class RecordFilter:
             return False
         if self.section is not None and record.section != self.section:
             return False
-        if self.owner is not None and record.name.lower().rstrip(".") != self.owner:
+        if self.owner is not None and normalize_domain(record.name) != self.owner:
             return False
         if self.min_ttl is not None and record.ttl < self.min_ttl:
             return False
@@ -1927,7 +1977,7 @@ class NameValidator:
     @staticmethod
     def validate(name):
         normalized = normalize_domain(name)
-        labels = normalized.split(".")
+        labels = [] if normalized == "." else normalized.split(".")
         return {
             "original": name,
             "normalized": normalized,
@@ -1935,7 +1985,7 @@ class NameValidator:
             "label_count": len(labels),
             "wire_length": len(encode_name(normalized)),
             "ascii_length": len(normalized),
-            "internationalized": name.lower().rstrip(".") != normalized,
+            "internationalized": normalize_domain(name) != name.lower().removesuffix(".") if name != "." else False,
         }
 
     @staticmethod
@@ -2042,9 +2092,9 @@ class ExportManager:
             atomic_write_json(filename, data)
             return
         if format_name == "ndjson":
-            content = ResponseFormatter.ndjson(data)
+            content = ResponseFormatter.ndjson(data if isinstance(data, list) else [data])
         elif format_name == "csv":
-            content = ResponseFormatter.csv(data)
+            content = ResponseFormatter.csv(data if isinstance(data, list) else [data])
         elif format_name == "text":
             content = str(data)
         else:
@@ -2093,7 +2143,11 @@ class StructuredPrinter:
         return str(data)
 
     def print(self, data):
-        print(self.render(data))
+        if self.format_name == "text":
+            print(lunar("D N S   A T L A S  /  LUNAR EDITION", "183;167;231"))
+            print("\n".join(terminal_safe(line) for line in self.render(data).split("\n")))
+        else:
+            print(self.render(data))
 
 
 class ConfigurationTemplate:
@@ -2179,10 +2233,14 @@ class Application:
         parser.add_argument("--export")
         parser.add_argument("--version", action="version", version=f"dns-cache-tool {VERSION}")
         parser.add_argument("--debug", action="store_true")
+        parser.add_argument("--no-color", action="store_true")
+        parser.add_argument("--system-resolvers", action="store_true")
         return parser
 
     def _resolver(self, args):
         config = Configuration.from_file(args.config)
+        if args.system_resolvers:
+            config.data["servers"] = LocalResolverConfiguration.read_resolv_conf()["nameservers"]
         if args.timeout is not None:
             config.data["timeout"] = args.timeout
         if args.retries is not None:
@@ -2199,7 +2257,9 @@ class Application:
         cache = None
         if not args.no_cache:
             cache = TTLCache(args.cache_file, int(config.data["cache_size"]))
-        return AdvancedResolver(config.endpoints(), config.options(), cache, config.policy())
+        resolver = AdvancedResolver(config.endpoints(), config.options(), cache, config.policy())
+        resolver.cache_policy = CachePolicy(max_entries=int(config.data["cache_size"]), max_ttl=int(config.data["cache_max_ttl"]), negative_max_ttl=int(config.data["negative_max_ttl"])).validate()
+        return resolver
 
     def _print(self, args, result, rows=False):
         format_name = "json" if args.json else args.format
@@ -2211,8 +2271,19 @@ class Application:
 
     def run(self, argv=None):
         args = self.parser.parse_args(argv)
+        if args.no_color:
+            os.environ["NO_COLOR"] = "1"
         try:
-            return self._run(args)
+            if args.watch is not None:
+                args.no_cache = True
+            if args.no_cache or args.environment or args.validate_name or args.analyze_ip:
+                return self._run(args)
+            path = Path(args.cache_file).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return self._run(args)
         except KeyboardInterrupt:
             print("Interrupted", file=sys.stderr)
             return 130
@@ -2307,8 +2378,8 @@ class Application:
             return 0
         server = ServerEndpoint.parse(args.server) if args.server else None
         journal = QueryJournal(JSONLinesLogger(args.journal)) if args.journal else None
-        response = QuerySession(resolver, journal).execute(domain, rtype, server)
-        if args.json or args.format != "text":
+        response = QuerySession(resolver, journal).execute(domain, rtype, server, follow=not args.no_follow_cname)
+        if args.json or args.format != "text" or args.export:
             self._print(args, {
                 "query": args.query,
                 "type": NAMES.get(rtype, f"TYPE{rtype}"),
@@ -2325,78 +2396,6 @@ class Application:
             raise CacheError("Cache is disabled")
 
 
-
-def main():
-    parser = argparse.ArgumentParser(description="DNS resolver with persistent TTL cache")
-    parser.add_argument("query", nargs="?")
-    parser.add_argument("-t", "--type", default="A")
-    parser.add_argument("-s", "--server", help="DNS server IP, IP:port, or [IPv6]:port")
-    parser.add_argument("--config")
-    parser.add_argument("--cache-file", default=str(Path.home() / ".cache" / "dns_cache_tool" / "cache.json"))
-    parser.add_argument("--cache-size", type=int, default=1000)
-    parser.add_argument("--timeout", type=float, default=3.0)
-    parser.add_argument("--retries", type=int, default=2)
-    parser.add_argument("--tcp", action="store_true")
-    parser.add_argument("--version", action="version", version="dns-cache-tool 2.1.0")
-    parser.add_argument("--no-cache", action="store_true")
-    parser.add_argument("--clear-cache", action="store_true")
-    parser.add_argument("--list-cache", action="store_true")
-    parser.add_argument("--stats", action="store_true")
-    parser.add_argument("--reverse", "-r", action="store_true")
-    parser.add_argument("--no-follow-cname", action="store_true")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--debug", action="store_true")
-    args = parser.parse_args()
-    try:
-        config = {}
-        if args.config:
-            config = json.loads(Path(args.config).read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("Configuration must be a JSON object")
-        servers = []
-        for item in config.get("servers", DEFAULT_SERVERS):
-            if isinstance(item, dict):
-                host = str(ipaddress.ip_address(item["ip"]))
-                port = int(item.get("port", 53))
-                if not 1 <= port <= 65535:
-                    raise ValueError("Server port must be between 1 and 65535")
-                servers.append((host, port))
-            else:
-                servers.append(server_address(str(item)))
-        if not servers:
-            raise ValueError("No DNS servers configured")
-        if args.timeout <= 0 or args.retries < 1 or args.cache_size < 1:
-            raise ValueError("Timeout, retries and cache size must be positive")
-        cache = None if args.no_cache else TTLCache(args.cache_file, args.cache_size)
-        if args.clear_cache:
-            if cache:
-                cache.clear()
-            print(json.dumps({"cleared": bool(cache)}) if args.json else "Cache cleared" if cache else "Cache disabled")
-            return 0
-        if args.stats:
-            result = cache.statistics() if cache else {"cache": "disabled"}
-            print(json.dumps(result, indent=2) if args.json else "\n".join(f"{key}: {value}" for key, value in result.items()))
-            return 0
-        if args.list_cache:
-            entries = cache.entries() if cache else []
-            print(json.dumps(entries, indent=2) if args.json else "\n".join(f"{item['key']} {item['status']} TTL={item['remaining_ttl']} records={item['records']}" for item in entries))
-            return 0
-        if not args.query:
-            parser.print_help()
-            return 0
-        qtype = 12 if args.reverse else TYPES.get(args.type.upper())
-        if qtype is None:
-            raise ValueError(f"Unsupported record type: {args.type}")
-        domain = reverse_domain(args.query) if args.reverse else args.query
-        resolver = Resolver(servers, args.timeout, args.retries, cache, args.tcp)
-        response = resolver.resolve(domain, qtype, server_address(args.server) if args.server else None, not args.no_follow_cname)
-        display(response, args.json, args.query, qtype)
-        return 0 if response.status == "NOERROR" else 3
-    except (ValueError, OSError, DNSError, json.JSONDecodeError) as exc:
-        if args.debug:
-            raise
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
 
 
 if __name__ == "__main__":
